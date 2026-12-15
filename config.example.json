@@ -2,6 +2,7 @@
   "traderApiKey": "PASTE_MAIN_ACCOUNT_API_KEY",
   "readerApiKeys": ["PASTE_READER_ACCOUNT_API_KEY"],
   "intervalSeconds": 30,
+  "readerIntervalSeconds": 2,
   "telegram": {
     "botToken": "",
     "chatId": ""

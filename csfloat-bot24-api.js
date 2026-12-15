@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const market = require("./csfloat-bot24-market");
-const VERSION = "24.API.2";
+const VERSION = "24.API.3";
 const phases = { 415: "ruby", 416: "sapphire", 417: "black pearl", 418: "phase 1", 419: "phase 2",
   420: "phase 3", 421: "phase 4", 568: "emerald", 569: "phase 1", 570: "phase 2", 571: "phase 3", 572: "phase 4" };
 
@@ -16,6 +16,8 @@ function validateConfig(config) {
   config = { ...config, traderApiKey: config.traderApiKey.trim(), readerApiKeys: [...new Set(config.readerApiKeys.map(k => k.trim()))] };
   if (config.readerApiKeys.includes(config.traderApiKey)) throw Error("Ключ основы нельзя использовать как читателя. Укажите ключ другого аккаунта.");
   if (!Number.isFinite(config.intervalSeconds) || config.intervalSeconds < 12) throw Error("intervalSeconds должен быть не меньше 12.");
+  config.readerIntervalSeconds ??= 2;
+  if (!Number.isFinite(config.readerIntervalSeconds) || config.readerIntervalSeconds < 1) throw Error("readerIntervalSeconds должен быть не меньше 1.");
   return config;
 }
 
@@ -48,14 +50,17 @@ function atomicSave(file, state) {
 }
 
 class ApiBot {
-  constructor(config, { transport = market.requestJson, log = console.log, state = { version: 1, strategies: {} }, save = () => {}, shouldStop = () => false, notify = async () => {} } = {}) {
+  constructor(config, { transport = market.requestJson, log = console.log, state = { version: 1, strategies: {} }, save = () => {}, shouldStop = () => false, notify = async () => {}, readerOptions = {} } = {}) {
     this.config = validateConfig(config);
     this.transport = transport;
     this.log = log;
     this.state = state;
     if (state.version !== 1 || !state.strategies || Array.isArray(state.strategies)) throw Error("Неверный формат api-state.json. Не удаляйте файл; проверьте его копию.");
     this.save = () => save(this.state);
-    this.readers = new market.ReaderPool(this.config.readerApiKeys, transport, log);
+    this.shouldStop = shouldStop;
+    this.readers = new market.ReaderPool(this.config.readerApiKeys, transport, log, {
+      intervalMs: this.config.readerIntervalSeconds * 1000, ...readerOptions, shouldStop: () => this.shouldStop() || this.stopped,
+    });
     this.listings = new Map();
     this.traderUntil = 0;
     this.stopped = false;
@@ -72,7 +77,10 @@ class ApiBot {
         this.traderUntil = Date.now() + Math.max(30000, error.retryMs || 0);
         this.log("API ОСНОВА: -20/429, пауза; торговые операции не повторяются вслепую.");
       }
-      if (error.status === 401 || error.status === 403) this.stopped = true;
+      if (error.status === 401 || error.status === 403) {
+        this.stopped = true;
+        this.stopReason = "Основной API-ключ отклонён (401/403). Проверь ключ и доступ к торговым методам.";
+      }
       throw error;
     }
   }
@@ -206,8 +214,14 @@ class ApiBot {
         result.changed++;
         await this.notify(`${skin.name}: ордер $${target}, остаток ${this.state.strategies[key].remaining}.`);
       } catch (error) {
+        if (error.code === "BOT_STOPPED") break;
         result.failed++;
         this.log(`Пропуск ${skin.name}: ${error.message}`);
+        if (error.code === "READERS_DISABLED") {
+          this.stopped = true;
+          this.stopReason = error.message;
+          break;
+        }
         if (this.traderUntil > Date.now()) break;
       }
     }
@@ -266,7 +280,7 @@ async function main() {
       const until = Date.now() + config.intervalSeconds * 1000;
       while (!stop && Date.now() < until) await new Promise(resolve => setTimeout(resolve, Math.min(1000, until - Date.now())));
     } while (!stop);
-    if (bot.stopped) throw Error("Основной API-ключ отклонён (401/403). Проверьте ключ и доступ к торговым методам.");
+    if (bot.stopped) throw Error(bot.stopReason || "Бот остановлен из-за недоступности API.");
   } finally { cleanup(); }
 }
 

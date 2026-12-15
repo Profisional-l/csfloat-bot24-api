@@ -108,28 +108,79 @@ function requestJson(apiKey, method, route, body) {
 }
 
 class ReaderPool {
-  constructor(keys, transport = requestJson, report = () => {}) {
-    this.accounts = [...new Set(keys)].map((key, index) => ({ key, index: index + 1, until: 0, disabled: false }));
+  constructor(keys, transport = requestJson, report = () => {}, {
+    intervalMs = 2000, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), shouldStop = () => false,
+  } = {}) {
+    this.accounts = [...new Set(keys)].map((key, index) => ({ key, index: index + 1, until: 0,
+      nextAt: 0, intervalMs, failures: 0, disabled: false }));
     this.transport = transport;
     this.report = report;
+    this.intervalMs = intervalMs;
+    this.now = now;
+    this.sleep = sleep;
+    this.shouldStop = shouldStop;
     this.next = 0;
+    this.queue = Promise.resolve();
   }
-  async request(method, route, body) {
-    for (let tried = 0; tried < this.accounts.length; tried++) {
-      const account = this.accounts[this.next++ % this.accounts.length];
-      if (account.disabled || account.until > Date.now()) continue;
+  request(method, route, body) {
+    const job = this.queue.then(() => this.read(method, route, body));
+    this.queue = job.catch(() => {});
+    return job;
+  }
+  checkStop() {
+    if (this.shouldStop()) throw Object.assign(Error("Остановка ожидания API."), { code: "BOT_STOPPED" });
+  }
+  async wait(ms) {
+    const end = this.now() + ms;
+    while (this.now() < end) {
+      this.checkStop();
+      await this.sleep(Math.min(1000, end - this.now()));
+    }
+    this.checkStop();
+  }
+  async read(method, route, body) {
+    let transientFailures = 0;
+    while (true) {
+      this.checkStop();
+      const available = this.accounts.filter(account => !account.disabled);
+      if (!available.length) throw Object.assign(Error("Все ключи читателей отключены (401/403). Проверь ключи и доступ; обход остановлен."), { code: "READERS_DISABLED" });
+      let account;
+      for (let tried = 0; tried < this.accounts.length; tried++) {
+        const candidate = this.accounts[this.next++ % this.accounts.length];
+        if (!candidate.disabled && Math.max(candidate.until, candidate.nextAt) <= this.now()) { account = candidate; break; }
+      }
+      if (!account) {
+        const delay = Math.max(1, Math.min(...available.map(a => Math.max(a.until, a.nextAt))) - this.now());
+        if (delay >= 5000 || available.every(a => a.until > this.now())) {
+          this.report(`API читатели: жду ${Math.ceil(delay / 1000)} сек; затем повторю тот же запрос. Список предметов не пропускаю.`);
+        }
+        await this.wait(delay);
+        continue;
+      }
+      account.nextAt = this.now() + account.intervalMs;
       try {
         const result = await this.transport(account.key, method, route, body);
+        account.failures = 0;
         this.report(`API читатель #${account.index}: ${method} ${route} — OK`);
         return result;
       }
       catch (error) {
-        if (error.status === 401 || error.status === 403) account.disabled = true;
-        else account.until = Date.now() + Math.max(30000, error.retryMs || 0);
-        this.report(`API читатель #${account.index}: ${error.status || "сбой соединения"}; ${account.disabled ? "ключ отключён" : "пауза"}`);
+        if (error.status === 401 || error.status === 403) {
+          account.disabled = true;
+          this.report(`API читатель #${account.index}: ${error.status}; ключ отключён.`);
+          continue;
+        }
+        const rateLimited = error.status === 429 || error.rateLimited || isRateLimit(error.message);
+        if (!rateLimited && error.status && error.status !== 408 && error.status < 500) throw error;
+        account.failures++;
+        const backoff = Math.min(300000, 30000 * 2 ** Math.min(account.failures - 1, 4));
+        const delay = Math.max(backoff, Number.isFinite(error.retryMs) ? error.retryMs : 0);
+        account.until = this.now() + delay;
+        if (rateLimited) account.intervalMs = Math.min(30000, Math.max(this.intervalMs, account.intervalMs * 2));
+        this.report(`API читатель #${account.index}: ${rateLimited ? "429/-20" : error.status || "сбой соединения"}; пауза ${Math.ceil(delay / 1000)} сек.`);
+        if (!rateLimited && ++transientFailures >= 3) throw error;
       }
     }
-    throw new Error("CSFloat: API-аккаунты недоступны или ожидают окончания паузы; проверка пропущена");
   }
 }
 
