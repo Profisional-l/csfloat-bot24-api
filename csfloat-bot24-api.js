@@ -3,9 +3,12 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const market = require("./csfloat-bot24-market");
-const VERSION = "24.API.3";
+const VERSION = "24.API.4";
 const phases = { 415: "ruby", 416: "sapphire", 417: "black pearl", 418: "phase 1", 419: "phase 2",
-  420: "phase 3", 421: "phase 4", 568: "emerald", 569: "phase 1", 570: "phase 2", 571: "phase 3", 572: "phase 4" };
+  420: "phase 3", 421: "phase 4", 568: "emerald", 569: "phase 1", 570: "phase 2", 571: "phase 3", 572: "phase 4",
+  617: "black pearl", 618: "phase 2", 619: "sapphire", // Butterfly Knife, Shadow Daggers
+  852: "phase 1", 853: "phase 2", 854: "phase 3", 855: "phase 4", // Talon Knife
+  1119: "emerald", 1120: "phase 1", 1121: "phase 2", 1122: "phase 3", 1123: "phase 4" }; // Glock-18
 
 function validateConfig(config) {
   const key = value => typeof value === "string" && value.trim() && !/PASTE_|REPLACE_|ВСТАВЬТЕ/.test(value);
@@ -115,7 +118,9 @@ class ApiBot {
     const hybrid = { min_float: skin.minFloat, max_float: skin.maxFloat };
     if (skin.paintSeeds.length) hybrid.paint_seeds = [...skin.paintSeeds];
     if (skin.phase) {
-      if (!Number.isInteger(item.paint_index) || phases[item.paint_index] !== skin.phase) throw Error("Фаза по ссылке не совпала с заданной; проверка пропущена.");
+      const actualPhase = Number.isInteger(item.paint_index) ? phases[item.paint_index] : null;
+      if (!actualPhase) throw Error(`Фаза не определена: paint_index=${item.paint_index ?? "нет"}, ожидается ${skin.phase}; проверка пропущена.`);
+      if (actualPhase !== skin.phase) throw Error(`Фаза по ссылке не совпала: ожидалась ${skin.phase}, получена ${actualPhase}, paint_index=${item.paint_index}; проверка пропущена.`);
       hybrid.paint_index = item.paint_index;
     }
     return { market_hash_name: item.market_hash_name, hybrid_properties: hybrid };
