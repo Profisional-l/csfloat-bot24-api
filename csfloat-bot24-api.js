@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const market = require("./csfloat-bot24-market");
-const VERSION = "24.API.4";
+const VERSION = "24.API.5";
 const phases = { 415: "ruby", 416: "sapphire", 417: "black pearl", 418: "phase 1", 419: "phase 2",
   420: "phase 3", 421: "phase 4", 568: "emerald", 569: "phase 1", 570: "phase 2", 571: "phase 3", 572: "phase 4",
   617: "black pearl", 618: "phase 2", 619: "sapphire", // Butterfly Knife, Shadow Daggers
@@ -52,6 +52,17 @@ function atomicSave(file, state) {
   fs.renameSync(file + ".tmp", file);
 }
 
+function formatTerminal(message, date = new Date()) {
+  return `\n${date.toLocaleTimeString("ru-RU", { hour12: false })} ${message}`;
+}
+function createLogger(file, { write = console.log, now = () => new Date(), append = line => fs.appendFileSync(file, line + "\n") } = {}) {
+  return (message, options = {}) => {
+    const date = now();
+    append(date.toISOString() + " " + message);
+    if (!options.detail) write(formatTerminal(message, date));
+  };
+}
+
 class ApiBot {
   constructor(config, { transport = market.requestJson, log = console.log, state = { version: 1, strategies: {} }, save = () => {}, shouldStop = () => false, notify = async () => {}, readerOptions = {} } = {}) {
     this.config = validateConfig(config);
@@ -61,7 +72,15 @@ class ApiBot {
     if (state.version !== 1 || !state.strategies || Array.isArray(state.strategies)) throw Error("Неверный формат api-state.json. Не удаляйте файл; проверьте его копию.");
     this.save = () => save(this.state);
     this.shouldStop = shouldStop;
-    this.readers = new market.ReaderPool(this.config.readerApiKeys, transport, log, {
+    this.readers = new market.ReaderPool(this.config.readerApiKeys, transport, (message, event) => {
+      this.log(message, { detail: true });
+      if (event?.kind === "wait") {
+        const reason = event.reason === "rate-limit" ? "CSFloat ограничил запросы (429/-20)" :
+          event.reason === "network" ? "Ошибка соединения с CSFloat" : "Соблюдаю интервал запросов";
+        const time = new Date(Date.now() + event.delayMs).toLocaleTimeString("ru-RU", { hour12: false });
+        this.say("ОЖИДАНИЕ API", `${reason}. Повтор через ${Math.ceil(event.delayMs / 1000)} сек, примерно в ${time}.\n  Жду доступа к API, не цены. Этот предмет остаётся в очереди. Ctrl+C — остановить.`);
+      } else if (event?.kind === "resumed") this.say("ПРОДОЛЖАЮ", "Ответ API получен. Продолжаю проверку этого предмета.");
+    }, {
       intervalMs: this.config.readerIntervalSeconds * 1000, ...readerOptions, shouldStop: () => this.shouldStop() || this.stopped,
     });
     this.listings = new Map();
@@ -71,14 +90,18 @@ class ApiBot {
     this.notify = async message => { try { await notify(message); } catch { this.log("Telegram: не удалось отправить уведомление."); } };
   }
 
+  say(status, text) {
+    this.log(`[${status}] ${this.context ? this.context + "\n  " : ""}${text}`);
+  }
+
   async trader(method, route, body) {
     if (this.traderUntil > Date.now()) throw Error("Основной API-аккаунт ожидает окончания паузы.");
-    this.log(`API ОСНОВА: ${method} ${route}`);
+    this.log(`API ОСНОВА: ${method} ${route}`, { detail: true });
     try { return await this.transport(this.config.traderApiKey, method, route, body); }
     catch (error) {
       if (error.rateLimited || market.isRateLimit(error.message)) {
         this.traderUntil = Date.now() + Math.max(30000, error.retryMs || 0);
-        this.log("API ОСНОВА: -20/429, пауза; торговые операции не повторяются вслепую.");
+        this.say("ОЖИДАНИЕ API ОСНОВЫ", `CSFloat ограничил запросы управления ордерами. Пауза ${Math.ceil((this.traderUntil - Date.now()) / 1000)} сек; результат создания проверяется отдельно.`);
       }
       if (error.status === 401 || error.status === 403) {
         this.stopped = true;
@@ -127,13 +150,20 @@ class ApiBot {
   }
 
   async cycle(skins, trade = false) {
+    this.context = "";
+    this.say("НАЧАЛО ОБХОДА", `${skins.length} строк. ${trade ? "ТОРГОВЛЯ: ордера могут изменяться" : "ПРОВЕРКА: ордера не изменяются"}.`);
     // One paginated account snapshot per cycle, not per item. Fresh snapshots only around writes.
     let orders = await this.ownOrders();
-    this.log(`API ОСНОВА: получено своих ордеров ${orders.length}; снимок один на цикл.`);
-    const result = { checked: 0, changed: 0, failed: 0 };
+    this.log(`API ОСНОВА: получено своих ордеров ${orders.length}; снимок один на цикл.`, { detail: true });
+    const result = { checked: 0, changed: 0, failed: 0, created: 0, updated: 0, deleted: 0, unchanged: 0, skipped: 0, planned: 0 };
     const keys = new Set();
+    let position = 0;
     for (const skin of skins) {
+      position++;
       if (this.stopped || this.shouldStop()) break;
+      const seeds = skin.paintSeeds.length ? skin.paintSeeds.slice(0, 3).join(",") + (skin.paintSeeds.length > 3 ? ` +${skin.paintSeeds.length - 3}` : "") : "любые";
+      this.context = `[${position}/${skins.length}] ${skin.name} | float ${skin.minFloat}–${skin.maxFloat} | паттерны ${seeds}`;
+      let deletedForReplacement = false;
       try {
         const query = await this.query(skin), key = strategyKey(query);
         if (keys.has(key)) throw Error("Повторяющиеся условия в списке предметов; вторая строка пропущена.");
@@ -141,17 +171,17 @@ class ApiBot {
         const own = ownMatching(orders, query);
         if (own.length > 1) throw Error("Несколько своих ордеров с одинаковыми условиями. Требуется ручная сверка.");
         const record = this.state.strategies[key];
-        if (record?.paused) { this.log(`${skin.name}: стратегия остановлена, проверьте api-state.json.`); continue; }
+        if (record?.paused) { result.skipped++; this.say("СТРОКА ОСТАНОВЛЕНА", `${record.reason || "Требуется сверка ордера"}. Новых действий по этой строке нет; смотри api-state.json.`); continue; }
         const current = own[0];
         if (record?.orderId && !current && !record.pending) {
           if (trade) { record.paused = true; this.save(); }
-          this.log(`${skin.name}: свой ордер исчез/исполнен; автоматически повторно не покупаю.`);
+          result.skipped++; this.say("ПРОПУЩЕН", "Свой ордер исчез или исполнен. Повторное создание заблокировано до сверки.");
           continue;
         }
         const quantity = current ? market.remainingQuantity(current) : (record?.remaining ?? skin.quantity);
         if (!quantity) {
           if (trade) { this.state.strategies[key] = { ...record, paused: true }; this.save(); }
-          this.log(`${skin.name}: заказ исполнен.`); continue;
+          result.skipped++; this.say("ИСПОЛНЕН", "Остаток ордера — 0. Новый ордер не создаю."); continue;
         }
         if (current && !record && Number(current.qty) !== skin.quantity) throw Error("Количество существующего ордера не совпало со списком.");
         if (current && !record && trade) {
@@ -159,7 +189,7 @@ class ApiBot {
           this.save();
         }
         if (record?.pending && record.stage === "creating" && !current) {
-          this.log(`${skin.name}: результат предыдущего POST не подтверждён; повторная покупка заблокирована. Проверьте ордера и api-state.json.`);
+          result.skipped++; this.say("НУЖНА СВЕРКА", "Предыдущее создание не подтверждено. Повтор заблокирован; проверь ордера на CSFloat и api-state.json.");
           continue;
         }
         if (record?.pending && current && String(current.id) !== record.orderId) {
@@ -169,33 +199,42 @@ class ApiBot {
         const data = await this.readers.request("POST", "/api/v1/buy-orders/similar-orders?limit=100", query);
         const best = market.competitorPrice(market.arrayPayload(data), own);
         result.checked++;
-        if (best === null) { this.log(`${skin.name}: конкурентов нет; цену не меняю.`); continue; }
+        if (best === null) { result.unchanged++; this.say("БЕЗ ИЗМЕНЕНИЙ", `Конкурентов нет. ${current ? 'Твой ордер $' + current.price / 100 + ' сохранён.' : 'Новый ордер не создаю.'}`); continue; }
         const target = market.candidatePrice(best, skin.minPrice);
-        this.log(`${skin.name}: рынок API $${best}; свой ${current ? '$' + current.price / 100 : 'нет'}; цель $${target}; максимум $${skin.maxPrice}`);
+        this.log(`${skin.name}: рынок API $${best}; свой ${current ? '$' + current.price / 100 : 'нет'}; цель $${target}; максимум $${skin.maxPrice}`, { detail: true });
         const overMax = Math.round(target * 100) > Math.floor(skin.maxPrice * 100);
-        if (overMax && (!current || (best > skin.maxPrice * 10 && best > 1000))) continue;
+        if (overMax && (!current || (best > skin.maxPrice * 10 && best > 1000))) {
+          result.skipped++; this.say("ПРОПУЩЕН", `Конкурент $${best}; нужна цена $${target}, твой максимум $${skin.maxPrice}. ${current ? "Рыночная цена подозрительна; существующий ордер сохранён." : "Новый ордер НЕ создан."}`); continue;
+        }
         if (!overMax && current?.price === Math.round(target * 100)) {
           if (trade) { this.state.strategies[key] = { orderId: String(current.id), remaining: quantity, pending: false }; this.save(); }
+          result.unchanged++; this.say("БЕЗ ИЗМЕНЕНИЙ", `Твой ордер $${current.price / 100} уже соответствует цели. Конкурент $${best}; максимум $${skin.maxPrice}.`);
           continue;
         }
-        if (!trade) { this.log(`ПРОВЕРКА: ${overMax ? 'удалил бы ордер выше лимита' : 'выставил бы за $' + target}; изменений нет.`); continue; }
+        if (!trade) {
+          result.planned++;
+          this.say("ТОЛЬКО ПРОВЕРКА", `${overMax ? 'Удалил бы существующий ордер: цель $' + target + ' выше максимума $' + skin.maxPrice : current ? 'Изменил бы цену $' + current.price / 100 + ' → $' + target : 'Создал бы НОВЫЙ ордер за $' + target}. Ничего не изменено. Для торговли — 2_START.cmd.`);
+          continue;
+        }
         // Refresh the main account immediately before writes, and compare ID/price/remaining.
         const fresh = ownMatching(await this.ownOrders(), query);
         if (fresh.length !== own.length || (current && (String(fresh[0].id) !== String(current.id) || fresh[0].price !== current.price || market.remainingQuantity(fresh[0]) !== quantity))) {
-          this.log("Свой ордер изменился перед операцией; пропускаю."); continue;
+          result.skipped++; this.say("ПРОПУЩЕН", "Свой ордер изменился перед операцией. Действие отменено."); continue;
         }
         const pending = { orderId: current ? String(current.id) : null, remaining: quantity,
           targetCents: Math.round(target * 100), pending: true, stage: "deleting" };
         this.state.strategies[key] = pending; this.save();
+        this.say("В РАБОТЕ", overMax ? `Удаляю ордер $${current.price / 100}: цель $${target} выше максимума $${skin.maxPrice}.` : current ? `Заменяю существующий ордер: $${current.price / 100} → $${target}. Жду подтверждения.` : `Создаю НОВЫЙ ордер за $${target}. Жду подтверждения.`);
         if (current) {
           await this.trader("DELETE", `/api/v1/buy-orders/${current.id}`);
           orders = await this.ownOrders();
           if (orders.some(order => String(order.id) === String(current.id))) throw Error("Удаление не подтверждено API.");
+          deletedForReplacement = true;
         }
         if (overMax) {
           this.state.strategies[key] = { paused: true, reason: "Цена выше максимума" }; this.save();
-          this.log("Ордер удалён: цена выше лимита. Стратегия остановлена.");
-          result.changed++;
+          this.say("УДАЛЁН", `Удаление ордера $${current.price / 100} подтверждено. Цель $${target} выше максимума $${skin.maxPrice}. Эта строка остановлена; новый ордер НЕ создан.`);
+          result.changed++; result.deleted++;
           await this.notify(`${skin.name}: ордер удалён, цена выше лимита.`); continue;
         }
         // Mark uncertain POST before sending it. A timeout must never create duplicates next cycle.
@@ -215,13 +254,15 @@ class ApiBot {
           throw createError || Error("Создание не подтверждено API; автоматический повтор заблокирован.");
         }
         this.state.strategies[key] = { orderId: String(created[0].id), remaining: market.remainingQuantity(created[0]), pending: false };
-        this.save(); this.log(`Готово: ордер ${created[0].id}, $${target}, остаток ${this.state.strategies[key].remaining}.`);
+        this.save();
+        if (current) { result.updated++; this.say("ЦЕНА ИЗМЕНЕНА", `$${current.price / 100} → $${target}. Старый ордер удалён, заменяющий подтверждён API.\n  ID ${created[0].id}; остаток ${this.state.strategies[key].remaining}.`); }
+        else { result.created++; this.say("СОЗДАН НОВЫЙ ОРДЕР", `$${target}; остаток ${this.state.strategies[key].remaining}. Создание подтверждено API.\n  ID ${created[0].id}.`); }
         result.changed++;
         await this.notify(`${skin.name}: ордер $${target}, остаток ${this.state.strategies[key].remaining}.`);
       } catch (error) {
         if (error.code === "BOT_STOPPED") break;
         result.failed++;
-        this.log(`Пропуск ${skin.name}: ${error.message}`);
+        this.say("ОШИБКА", `${error.message}\n  ${deletedForReplacement ? "Старый ордер УДАЛЁН. Новый ордер НЕ ПОДТВЕРЖДЁН." : "Успешное действие по этой строке не подтверждено."} Подробности: bot.log.`);
         if (error.code === "READERS_DISABLED") {
           this.stopped = true;
           this.stopReason = error.message;
@@ -230,7 +271,8 @@ class ApiBot {
         if (this.traderUntil > Date.now()) break;
       }
     }
-    this.log(`Цикл: цен проверено ${result.checked}, изменений ${result.changed}, ошибок ${result.failed}.`);
+    this.context = "";
+    this.say("ИТОГ ОБХОДА", `Цен проверено: ${result.checked}\n  НОВЫХ ордеров: ${result.created} | Цен изменено: ${result.updated} | Удалено: ${result.deleted}\n  Без изменений: ${result.unchanged} | Пропущено/остановлено: ${result.skipped} | Ошибок: ${result.failed}${trade ? "" : '\n  Это была ПРОВЕРКА. Возможных действий: ' + result.planned + '; реальных изменений: 0.'}`);
     return result;
   }
 }
@@ -260,11 +302,7 @@ async function main() {
   const trade = process.argv.includes("--trade");
   try {
     const state = fs.existsSync(stateFile) ? readJson("api-state.json") : { version: 1, strategies: {} };
-    const log = message => {
-      const line = new Date().toISOString() + " " + message;
-      console.log(line);
-      fs.appendFileSync(path.join(root, "bot.log"), line + "\n");
-    };
+    const log = createLogger(path.join(root, "bot.log"));
     const notify = async text => {
       if (!config.telegram?.botToken || !config.telegram?.chatId) return;
       const response = await fetch(`https://api.telegram.org/bot${config.telegram.botToken}/sendMessage`, {
@@ -274,7 +312,7 @@ async function main() {
       if (!response.ok || !(await response.json()).ok) throw Error("Telegram не подтвердил отправку.");
     };
     const bot = new ApiBot(config, { state, log, notify, save: value => atomicSave(stateFile, value), shouldStop: () => stop });
-    console.log(`CSFloat Bot ${VERSION} | ${trade ? "ТОРГОВЛЯ" : "ПРОВЕРКА БЕЗ ИЗМЕНЕНИЙ"}`);
+    console.log(`\n========== CSFloat Bot ${VERSION} ==========\n${trade ? "ТОРГОВЛЯ ВКЛЮЧЕНА: создание, замена и удаление ордеров" : "ТОЛЬКО ПРОВЕРКА: ордера не изменяются"}\n`);
     console.log(`Папка: ${root}\nРынок: ${config.readerApiKeys.length} ключ(а) читателей. Основа: только свои ордера. Браузер не используется.`);
     do {
       try {
@@ -283,6 +321,7 @@ async function main() {
       } catch (error) { console.error(error.message); if (!trade) process.exitCode = 1; }
       if (!trade || stop || bot.stopped) break;
       const until = Date.now() + config.intervalSeconds * 1000;
+      log(`[ПАУЗА МЕЖДУ ОБХОДАМИ] ${config.intervalSeconds} сек. Затем новый обход списка.`);
       while (!stop && Date.now() < until) await new Promise(resolve => setTimeout(resolve, Math.min(1000, until - Date.now())));
     } while (!stop);
     if (bot.stopped) throw Error(bot.stopReason || "Бот остановлен из-за недоступности API.");
@@ -290,4 +329,4 @@ async function main() {
 }
 
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { ApiBot, parseSkins, validateConfig, strategyKey, atomicSave };
+module.exports = { ApiBot, parseSkins, validateConfig, strategyKey, atomicSave, formatTerminal, createLogger };

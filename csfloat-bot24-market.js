@@ -140,6 +140,7 @@ class ReaderPool {
   }
   async read(method, route, body) {
     let transientFailures = 0;
+    let waited = false;
     while (true) {
       this.checkStop();
       const available = this.accounts.filter(account => !account.disabled);
@@ -152,7 +153,11 @@ class ReaderPool {
       if (!account) {
         const delay = Math.max(1, Math.min(...available.map(a => Math.max(a.until, a.nextAt))) - this.now());
         if (delay >= 5000 || available.every(a => a.until > this.now())) {
-          this.report(`API читатели: жду ${Math.ceil(delay / 1000)} сек; затем повторю тот же запрос. Список предметов не пропускаю.`);
+          const cooling = available.some(a => a.until > this.now());
+          const reason = !cooling ? "pacing" : available.some(a => a.until > this.now() && a.rateLimited) ? "rate-limit" : "network";
+          this.report(`API читатели: жду ${Math.ceil(delay / 1000)} сек; затем повторю тот же запрос. Список предметов не пропускаю.`,
+            { kind: "wait", reason, delayMs: delay });
+          waited = true;
         }
         await this.wait(delay);
         continue;
@@ -161,6 +166,7 @@ class ReaderPool {
       try {
         const result = await this.transport(account.key, method, route, body);
         account.failures = 0;
+        if (waited) this.report("API снова отвечает; продолжаю текущий предмет.", { kind: "resumed" });
         this.report(`API читатель #${account.index}: ${method} ${route} — OK`);
         return result;
       }
@@ -176,6 +182,7 @@ class ReaderPool {
         const backoff = Math.min(300000, 30000 * 2 ** Math.min(account.failures - 1, 4));
         const delay = Math.max(backoff, Number.isFinite(error.retryMs) ? error.retryMs : 0);
         account.until = this.now() + delay;
+        account.rateLimited = rateLimited;
         if (rateLimited) account.intervalMs = Math.min(30000, Math.max(this.intervalMs, account.intervalMs * 2));
         this.report(`API читатель #${account.index}: ${rateLimited ? "429/-20" : error.status || "сбой соединения"}; пауза ${Math.ceil(delay / 1000)} сек.`);
         if (!rateLimited && ++transientFailures >= 3) throw error;
