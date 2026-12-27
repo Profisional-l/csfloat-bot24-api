@@ -69,6 +69,26 @@ function removeManaged(base, folder) {
   fs.rmSync(checked, { recursive: true, force: true });
 }
 
+function backupState(root, state) {
+  const paths = servicePaths(root);
+  const folder = path.join(paths.service, "state-backups");
+  if (fs.existsSync(folder) && (fs.lstatSync(folder).isSymbolicLink() || !fs.statSync(folder).isDirectory())) throw Error("Проверь папку резервных копий базы: найдена ссылка или файл.");
+  fs.mkdirSync(folder, { recursive: true });
+  if (!fs.realpathSync(folder).startsWith(paths.root + path.sep)) throw Error("Папка резервных копий базы находится вне папки бота.");
+  const stamp = new Date().toISOString().replace(/\D/g, "");
+  const file = path.join(folder, `state-${stamp}-${crypto.randomBytes(3).toString("hex")}.json`);
+  const fd = fs.openSync(file, "wx");
+  try { fs.writeFileSync(fd, JSON.stringify(state, null, 2)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  const files = fs.readdirSync(folder).filter(name => /^state-\d{17}-[a-f0-9]{6}\.json$/.test(name))
+    .map(name => path.join(folder, name)).filter(name => fs.lstatSync(name).isFile() && !fs.lstatSync(name).isSymbolicLink())
+    .sort((a, b) => Number(b === file) - Number(a === file) || fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs || b.localeCompare(a));
+  for (const old of files.slice(3)) {
+    if (path.dirname(path.resolve(old)) !== fs.realpathSync(folder)) throw Error("Небезопасный путь копии базы.");
+    fs.unlinkSync(old);
+  }
+  return file;
+}
+
 function maintainService(root, { keep = [], log = () => {} } = {}) {
   const paths = servicePaths(root);
   let moved = 0, removed = 0;
@@ -223,4 +243,4 @@ if (require.main === module) {
     console.error(error.message); process.exitCode = 1;
   });
 }
-module.exports = { ALLOWED, sha, validateManifest, validateDownload, acquireLock, applyFiles, githubFile, update, maintainService, maintenance };
+module.exports = { ALLOWED, sha, validateManifest, validateDownload, acquireLock, applyFiles, githubFile, update, maintainService, maintenance, backupState };

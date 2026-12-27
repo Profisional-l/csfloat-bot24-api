@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const market = require("./csfloat-bot24-market");
-const VERSION = "24.API.8";
+const VERSION = "24.API.9";
 const phases = { 415: "ruby", 416: "sapphire", 417: "black pearl", 418: "phase 1", 419: "phase 2",
   420: "phase 3", 421: "phase 4", 568: "emerald", 569: "phase 1", 570: "phase 2", 571: "phase 3", 572: "phase 4",
   617: "black pearl", 618: "phase 2", 619: "sapphire", // Butterfly Knife, Shadow Daggers
@@ -92,16 +92,17 @@ async function selectStartupAction(state, { ask, write = console.log }) {
   if (info.phase === "placing") write(info.cursor ? "Выставление было прервано. Можно продолжить с сохранённого места." : "Готов к первому выставлению ордеров по твоему списку.");
   else write("Обычный запуск проверяет только сохранённые ордера.");
   if (info.phase === "monitoring" && !info.active) write("Сейчас нет ордеров для мониторинга. Чтобы попробовать выставить новые, выбери 2.");
-  write(`\n1 — ${info.phase === "placing" ? info.cursor ? "Продолжить выставление с места остановки" : "Начать выставление, затем следить за ордерами" : "Продолжить работу с сохранёнными ордерами"} (Enter)\n2 — Добавить новые ордера (например, после пополнения баланса)\n3 — Только проверить, ничего не менять\n0 — Выйти\n\nПункты 1 и 2 включают торговлю. База и защита от повторных покупок сохраняются.`);
+  write(`\n1 — ${info.phase === "placing" ? info.cursor ? "Продолжить выставление с места остановки" : "Начать выставление, затем следить за ордерами" : "Продолжить работу с сохранёнными ордерами"} (Enter)\n2 — Добавить новые ордера (например, после пополнения баланса)\n3 — Только проверить, ничего не менять\n4 — Новый список: все старые ордера уже удалены, начать заново\n0 — Выйти\n\nПункты 1 и 2 включают торговлю с прежней базой. Пункт 4 сохранит копию базы и запросит подтверждение нового начала.`);
   while (true) {
-    const answer = await ask("Выбери 1, 2, 3 или 0 [1]: ");
+    const answer = await ask("Выбери 1, 2, 3, 4 или 0 [1]: ");
     if (answer === null || answer === undefined) return "exit";
     const choice = String(answer).trim();
     if (!choice || choice === "1") return "continue";
     if (choice === "2") return "add";
     if (choice === "3") return "check";
+    if (choice === "4") return "reset";
     if (choice === "0") return "exit";
-    write("Введи только 1, 2, 3 или 0. Enter — продолжить обычную работу.");
+    write("Введи только 1, 2, 3, 4 или 0. Enter — продолжить обычную работу.");
   }
 }
 
@@ -117,6 +118,24 @@ function prepareAdditionalOrders(state) {
   for (const [key, record] of Object.entries(state.strategies || {})) {
     if (record.paused && record.reason === "Не выставлен: лимит баланса") delete state.strategies[key];
   }
+}
+
+async function resetForNewList(bot, root, { ask, write = console.log, backup = require("./bot24-update").backupState }) {
+  const openOrders = async () => (await bot.ownOrders()).filter(order => market.remainingQuantity(order) > 0);
+  const orders = await openOrders();
+  if (orders.length) { write(`Начать заново нельзя: на CSFloat ещё ${orders.length} открытых ордеров. База сохранена. Продолжи работу через пункт 1 или 2.`); return false; }
+  write("Открытых ордеров на CSFloat нет. Старую базу сохраню в .updates/state-backups. Новый список начнётся с первой строки.\nЕсли ранее были покупки, новый запуск может купить такие же предметы снова. Проверь историю сделок перед подтверждением.");
+  const answer = await ask("Начать торговлю заново по новому списку? Введи ДА; Enter — отмена: ");
+  if (String(answer ?? "").trim().toLowerCase() !== "да" || bot.shouldStop()) { write("Новое начало отменено. База сохранена."); return false; }
+  if ((await openOrders()).length) { write("На аккаунте появились открытые ордера. Новое начало отменено; база сохранена."); return false; }
+  if (bot.shouldStop()) { write("Новое начало отменено. База сохранена."); return false; }
+  const previous = bot.state;
+  const copy = backup(root, previous);
+  bot.state = { version: 1, strategies: {}, workflow: { phase: "placing", cursor: 0 } };
+  try { bot.save(); } catch (error) { bot.state = previous; throw error; }
+  bot.listings.clear();
+  write(`База для нового списка подготовлена. Копия прежней базы: ${copy}\nНачинаю выставление по новому списку.`);
+  return true;
 }
 
 class ApiBot {
@@ -404,18 +423,20 @@ async function main() {
   let stop = false;
   process.once("SIGINT", () => { stop = true; console.log("Останавливаю после текущей операции..."); });
   let trade = process.argv.includes("--trade");
+  let prompt;
   try {
     try { require("./bot24-update").maintainService(root, { log: console.log }); }
     catch { console.log("Служебные папки пока не удалось привести в порядок. Работа бота продолжится."); }
     const state = fs.existsSync(stateFile) ? readJson("api-state.json") : { version: 1, strategies: {} };
     let addOrders = process.argv.includes("--add-orders") && (trade || process.argv.includes("--menu"));
+    let resetRequested = false;
     if (process.argv.includes("--menu") && !addOrders) {
-      const prompt = createPrompt();
-      let action;
-      try { action = await selectStartupAction(state, { ask: prompt.ask }); } finally { prompt.close(); }
+      prompt = createPrompt();
+      const action = await selectStartupAction(state, { ask: prompt.ask });
       if (action === "exit" || stop) { console.log("Бот не запущен. До встречи!"); return; }
       trade = action !== "check";
       addOrders = action === "add";
+      resetRequested = action === "reset";
     }
     if (addOrders) {
       startupSummary(state);
@@ -433,6 +454,8 @@ async function main() {
       if (!response.ok || !(await response.json()).ok) throw Error("Telegram не подтвердил отправку.");
     };
     const bot = new ApiBot(config, { state, log, notify, save: value => atomicSave(stateFile, value), shouldStop: () => stop });
+    if (resetRequested && !await resetForNewList(bot, root, { ask: prompt.ask })) return;
+    prompt?.close();
     console.log(`\n========== CSFloat Bot ${VERSION} ==========\n${trade ? "ТОРГОВЛЯ ВКЛЮЧЕНА: создание, замена и удаление ордеров" : "ТОЛЬКО ПРОВЕРКА: ордера не изменяются"}\n`);
     console.log(`Папка: ${root}\nРынок: ${config.readerApiKeys.length} ключ(а) читателей. Основа: только свои ордера. Браузер не используется.`);
     do {
@@ -446,8 +469,8 @@ async function main() {
       while (!stop && Date.now() < until) await new Promise(resolve => setTimeout(resolve, Math.min(1000, until - Date.now())));
     } while (!stop);
     if (bot.stopped) throw Error(bot.stopReason || "Бот остановлен из-за недоступности API.");
-  } finally { cleanup(); }
+  } finally { prompt?.close(); cleanup(); }
 }
 
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { ApiBot, parseSkins, validateConfig, strategyKey, atomicSave, formatTerminal, createLogger, startupSummary, selectStartupAction, createPrompt, prepareAdditionalOrders };
+module.exports = { ApiBot, parseSkins, validateConfig, strategyKey, atomicSave, formatTerminal, createLogger, startupSummary, selectStartupAction, createPrompt, prepareAdditionalOrders, resetForNewList };
