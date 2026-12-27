@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const market = require("./csfloat-bot24-market");
-const VERSION = "24.API.6";
+const VERSION = "24.API.7";
 const phases = { 415: "ruby", 416: "sapphire", 417: "black pearl", 418: "phase 1", 419: "phase 2",
   420: "phase 3", 421: "phase 4", 568: "emerald", 569: "phase 1", 570: "phase 2", 571: "phase 3", 572: "phase 4",
   617: "black pearl", 618: "phase 2", 619: "sapphire", // Butterfly Knife, Shadow Daggers
@@ -74,6 +74,49 @@ function createLogger(file, { write = console.log, now = () => new Date(), appen
     append(date.toISOString() + " " + message);
     if (!options.detail) write(formatTerminal(message, date));
   };
+}
+
+function startupSummary(state) {
+  if (state.version !== 1 || !state.strategies || Array.isArray(state.strategies) || typeof state.strategies !== "object") throw Error("Не удалось прочитать базу ордеров. Не удаляй api-state.json; пришли его для проверки.");
+  const records = Object.values(state.strategies);
+  const active = records.filter(record => !record.paused && (record.orderId || record.tracked || (record.pending && record.stage === "creating"))).length;
+  const phase = state.workflow?.phase || (records.length ? "monitoring" : "placing");
+  const cursor = state.workflow?.cursor || 0;
+  return { active, phase, cursor, balance: state.workflow?.reason === "balance" };
+}
+
+async function selectStartupAction(state, { ask, write = console.log }) {
+  const info = startupSummary(state);
+  write(`\n========== CSFloat Bot ${VERSION} ==========\nСохранено для работы: ${info.active} ордер(ов).`);
+  if (info.balance) write("В прошлый раз выставление остановилось из-за баланса.");
+  if (info.phase === "placing") write(info.cursor ? "Выставление было прервано. Можно продолжить с сохранённого места." : "Готов к первому выставлению ордеров по твоему списку.");
+  else write("Обычный запуск проверяет только сохранённые ордера.");
+  if (info.phase === "monitoring" && !info.active) write("Сейчас нет ордеров для мониторинга. Чтобы попробовать выставить новые, выбери 2.");
+  write(`\n1 — ${info.phase === "placing" ? info.cursor ? "Продолжить выставление с места остановки" : "Начать выставление, затем следить за ордерами" : "Продолжить работу с сохранёнными ордерами"} (Enter)\n2 — Добавить новые ордера (например, после пополнения баланса)\n3 — Только проверить, ничего не менять\n0 — Выйти\n\nПункты 1 и 2 включают торговлю. База и защита от повторных покупок сохраняются.`);
+  while (true) {
+    const answer = await ask("Выбери 1, 2, 3 или 0 [1]: ");
+    if (answer === null || answer === undefined) return "exit";
+    const choice = String(answer).trim();
+    if (!choice || choice === "1") return "continue";
+    if (choice === "2") return "add";
+    if (choice === "3") return "check";
+    if (choice === "0") return "exit";
+    write("Введи только 1, 2, 3 или 0. Enter — продолжить обычную работу.");
+  }
+}
+
+function createPrompt(input = process.stdin, output = process.stdout) {
+  const rl = require("node:readline").createInterface({ input, output, terminal: Boolean(input.isTTY && output.isTTY) });
+  const lines = rl[Symbol.asyncIterator]();
+  rl.on("SIGINT", () => rl.close());
+  return { ask: async text => { output.write(text); const line = await lines.next(); return line.done ? null : line.value; }, close: () => rl.close() };
+}
+
+function prepareAdditionalOrders(state) {
+  state.workflow = { phase: "placing", cursor: 0 };
+  for (const [key, record] of Object.entries(state.strategies || {})) {
+    if (record.paused && record.reason === "Не выставлен: лимит баланса") delete state.strategies[key];
+  }
 }
 
 class ApiBot {
@@ -360,14 +403,22 @@ async function main() {
   process.once("exit", cleanup);
   let stop = false;
   process.once("SIGINT", () => { stop = true; console.log("Останавливаю после текущей операции..."); });
-  const trade = process.argv.includes("--trade");
+  let trade = process.argv.includes("--trade");
   try {
     const state = fs.existsSync(stateFile) ? readJson("api-state.json") : { version: 1, strategies: {} };
-    if (trade && process.argv.includes("--add-orders")) {
-      state.workflow = { phase: "placing", cursor: 0 };
-      for (const [key, record] of Object.entries(state.strategies || {})) {
-        if (record.paused && record.reason === "Не выставлен: лимит баланса") delete state.strategies[key];
-      }
+    let addOrders = process.argv.includes("--add-orders") && (trade || process.argv.includes("--menu"));
+    if (process.argv.includes("--menu") && !addOrders) {
+      const prompt = createPrompt();
+      let action;
+      try { action = await selectStartupAction(state, { ask: prompt.ask }); } finally { prompt.close(); }
+      if (action === "exit" || stop) { console.log("Бот не запущен. До встречи!"); return; }
+      trade = action !== "check";
+      addOrders = action === "add";
+    }
+    if (addOrders) {
+      startupSummary(state);
+      trade = true;
+      prepareAdditionalOrders(state);
       atomicSave(stateFile, state);
     }
     const log = createLogger(path.join(root, "bot.log"));
@@ -397,4 +448,4 @@ async function main() {
 }
 
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { ApiBot, parseSkins, validateConfig, strategyKey, atomicSave, formatTerminal, createLogger };
+module.exports = { ApiBot, parseSkins, validateConfig, strategyKey, atomicSave, formatTerminal, createLogger, startupSummary, selectStartupAction, createPrompt, prepareAdditionalOrders };

@@ -12,5 +12,5 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-node csfloat-bot24-api.js --trade %*
+node csfloat-bot24-api.js --menu %*
 pause
