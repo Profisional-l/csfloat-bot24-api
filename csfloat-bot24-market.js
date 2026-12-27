@@ -6,6 +6,11 @@ function isRateLimit(message) {
   return /(?:^|[^\d])-20\b|HTTP\s+429\b|too many requests|rate.?limit|try again later/i.test(String(message));
 }
 
+function isBalanceError(value) {
+  const text = typeof value === "string" ? value : JSON.stringify(value || "");
+  return /insufficient[_\s-]*(?:funds|balance)|not enough[_\s-]*(?:funds|balance)|(?:exceed|limit|10.{0,15}times).{0,100}balance|balance.{0,100}(?:exceed|limit)|недостаточн.{0,30}(?:средств|баланс)|лимит.{0,30}баланс/i.test(text);
+}
+
 function arrayPayload(payload, field = "data") {
   const rows = Array.isArray(payload) ? payload : payload?.[field];
   if (!Array.isArray(rows)) throw new Error("CSFloat: неизвестный формат ответа ордеров");
@@ -93,6 +98,9 @@ function requestJson(apiKey, method, route, body) {
           const error = new Error(`CSFloat API: HTTP ${res.statusCode}${isRateLimit(message) ? " (-20)" : ""}`);
           error.status = res.statusCode;
           error.rateLimited = res.statusCode === 429 || isRateLimit(message);
+          error.balanceLimited = !error.rateLimited && isBalanceError(data);
+          error.apiCode = data?.code ?? data?.error?.code;
+          if (error.balanceLimited) error.message += " (недостаточно баланса или превышен лимит суммы ордеров)";
           const retry = res.headers["retry-after"];
           error.retryMs = /^\d+(\.\d+)?$/.test(retry || "") ? Number(retry) * 1000 :
             Math.max(0, Date.parse(retry) - Date.now()) || 30000;
@@ -192,4 +200,4 @@ class ReaderPool {
 }
 
 module.exports = { isRateLimit, arrayPayload, sameConditions, remainingQuantity,
-  competitorPrice, candidatePrice, targetPrice, ReaderPool, requestJson };
+  competitorPrice, candidatePrice, targetPrice, ReaderPool, requestJson, isBalanceError };

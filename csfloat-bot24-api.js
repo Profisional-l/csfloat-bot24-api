@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const market = require("./csfloat-bot24-market");
-const VERSION = "24.API.5";
+const VERSION = "24.API.6";
 const phases = { 415: "ruby", 416: "sapphire", 417: "black pearl", 418: "phase 1", 419: "phase 2",
   420: "phase 3", 421: "phase 4", 568: "emerald", 569: "phase 1", 570: "phase 2", 571: "phase 3", 572: "phase 4",
   617: "black pearl", 618: "phase 2", 619: "sapphire", // Butterfly Knife, Shadow Daggers
@@ -47,6 +47,19 @@ function parseSkins(text) {
 
 function strategyKey(query) { return JSON.stringify(query); }
 function ownMatching(orders, query) { return orders.filter(order => market.sameConditions(order, query)); }
+function matchesConfiguredSkin(query, skin) {
+  const name = text => String(text).replace(/^Normal\s+/i, "").replace(/★/g, "")
+    .replace(/\((?:phase\s*[1-4]|ruby|sapphire|black pearl|emerald|factory new|minimal wear|field-tested|well-worn|battle-scarred)\)/gi, "")
+    .replace(/\s+/g, " ").trim().toLowerCase();
+  if (name(query.market_hash_name) !== name(skin.name)) return false;
+  const hybrid = { min_float: skin.minFloat, max_float: skin.maxFloat };
+  if (skin.paintSeeds.length) hybrid.paint_seeds = skin.paintSeeds;
+  if (skin.phase) {
+    if (phases[query.hybrid_properties?.paint_index] !== skin.phase) return false;
+    hybrid.paint_index = query.hybrid_properties.paint_index;
+  }
+  return market.sameConditions(query, { market_hash_name: query.market_hash_name, hybrid_properties: hybrid });
+}
 function atomicSave(file, state) {
   fs.writeFileSync(file + ".tmp", JSON.stringify(state, null, 2));
   fs.renameSync(file + ".tmp", file);
@@ -151,21 +164,46 @@ class ApiBot {
 
   async cycle(skins, trade = false) {
     this.context = "";
-    this.say("НАЧАЛО ОБХОДА", `${skins.length} строк. ${trade ? "ТОРГОВЛЯ: ордера могут изменяться" : "ПРОВЕРКА: ордера не изменяются"}.`);
+    const phase = this.state.workflow?.phase || (Object.keys(this.state.strategies).length ? "monitoring" : "placing");
+    if (trade && !this.state.workflow) { this.state.workflow = { phase, cursor: 0 }; this.save(); }
+    let entries;
+    if (phase === "monitoring") {
+      entries = [];
+      for (const [key, record] of Object.entries(this.state.strategies)) {
+        if (record.paused || (!record.orderId && !record.tracked && !(record.pending && record.stage === "creating"))) continue;
+        let query;
+        try { query = record.query || JSON.parse(key); } catch { this.say("НУЖНА СВЕРКА", "Не удалось прочитать условия сохранённого ордера."); continue; }
+        const matching = skins.map((skin, index) => ({ skin, index })).filter(entry => matchesConfiguredSkin(query, entry.skin));
+        if (!matching.length) continue;
+        if (matching.some(entry => entry.skin.minPrice !== matching[0].skin.minPrice || entry.skin.maxPrice !== matching[0].skin.maxPrice || entry.skin.quantity !== matching[0].skin.quantity)) {
+          this.say("НУЖНА СВЕРКА", "У одинаковых сохранённых условий разные цены/количество в списке. Ордер пропущен."); continue;
+        }
+        entries.push({ ...matching[0], query });
+      }
+    } else {
+      const signature = JSON.stringify(skins);
+      if (trade && this.state.workflow.listSignature !== signature) {
+        this.state.workflow.cursor = 0; this.state.workflow.listSignature = signature; this.save();
+      }
+      entries = skins.map((skin, index) => ({ skin, index })).slice(trade ? this.state.workflow.cursor || 0 : 0);
+    }
+    this.say("НАЧАЛО ОБХОДА", `${phase === "monitoring" ? "МОНИТОРИНГ СОХРАНЁННЫХ ОРДЕРОВ" : "ПЕРВИЧНОЕ ВЫСТАВЛЕНИЕ"}: ${entries.length} строк из ${skins.length}. ${trade ? "ТОРГОВЛЯ: ордера могут изменяться" : "ПРОВЕРКА: ордера не изменяются"}.`);
     // One paginated account snapshot per cycle, not per item. Fresh snapshots only around writes.
     let orders = await this.ownOrders();
     this.log(`API ОСНОВА: получено своих ордеров ${orders.length}; снимок один на цикл.`, { detail: true });
     const result = { checked: 0, changed: 0, failed: 0, created: 0, updated: 0, deleted: 0, unchanged: 0, skipped: 0, planned: 0 };
     const keys = new Set();
     let position = 0;
-    for (const skin of skins) {
+    for (const entry of entries) {
+      const { skin } = entry;
       position++;
       if (this.stopped || this.shouldStop()) break;
       const seeds = skin.paintSeeds.length ? skin.paintSeeds.slice(0, 3).join(",") + (skin.paintSeeds.length > 3 ? ` +${skin.paintSeeds.length - 3}` : "") : "любые";
-      this.context = `[${position}/${skins.length}] ${skin.name} | float ${skin.minFloat}–${skin.maxFloat} | паттерны ${seeds}`;
+      this.context = `[${position}/${entries.length}] ${skin.name} | float ${skin.minFloat}–${skin.maxFloat} | паттерны ${seeds}`;
       let deletedForReplacement = false;
+      let advance = true;
       try {
-        const query = await this.query(skin), key = strategyKey(query);
+        const query = entry.query || await this.query(skin), key = strategyKey(query);
         if (keys.has(key)) throw Error("Повторяющиеся условия в списке предметов; вторая строка пропущена.");
         keys.add(key);
         const own = ownMatching(orders, query);
@@ -185,7 +223,7 @@ class ApiBot {
         }
         if (current && !record && Number(current.qty) !== skin.quantity) throw Error("Количество существующего ордера не совпало со списком.");
         if (current && !record && trade) {
-          this.state.strategies[key] = { orderId: String(current.id), remaining: quantity, pending: false };
+          this.state.strategies[key] = { orderId: String(current.id), remaining: quantity, pending: false, query };
           this.save();
         }
         if (record?.pending && record.stage === "creating" && !current) {
@@ -222,7 +260,7 @@ class ApiBot {
           result.skipped++; this.say("ПРОПУЩЕН", "Свой ордер изменился перед операцией. Действие отменено."); continue;
         }
         const pending = { orderId: current ? String(current.id) : null, remaining: quantity,
-          targetCents: Math.round(target * 100), pending: true, stage: "deleting" };
+          targetCents: Math.round(target * 100), pending: true, stage: "deleting", tracked: Boolean(current || record?.orderId || record?.tracked), query };
         this.state.strategies[key] = pending; this.save();
         this.say("В РАБОТЕ", overMax ? `Удаляю ордер $${current.price / 100}: цель $${target} выше максимума $${skin.maxPrice}.` : current ? `Заменяю существующий ордер: $${current.price / 100} → $${target}. Жду подтверждения.` : `Создаю НОВЫЙ ордер за $${target}. Жду подтверждения.`);
         if (current) {
@@ -244,32 +282,55 @@ class ApiBot {
           await this.trader("POST", "/api/v1/buy-orders", { ...query, max_price: pending.targetCents, quantity });
         } catch (error) { createError = error; }
         if (createError && ((createError.status >= 400 && createError.status < 500 && createError.status !== 408) ||
-            (createError.rateLimited && createError.status < 300))) {
+            (createError.rateLimited && createError.status < 300) || createError.balanceLimited)) {
           // Explicit server rejection, unlike timeout: safe to retry after cooldown/reconciliation.
           pending.stage = "rejected"; this.save();
+        }
+        if (createError && (createError.balanceLimited || market.isBalanceError(createError.message))) {
+          this.state.workflow = { ...this.state.workflow, phase: "monitoring", reason: "balance" };
+          if (!current && !record?.orderId && !record?.tracked) {
+            this.state.strategies[key] = { paused: true, reason: "Не выставлен: лимит баланса" };
+          }
+          this.save();
+          createError.balanceLimited = true;
+          throw createError;
         }
         orders = await this.ownOrders();
         const created = ownMatching(orders, query);
         if (created.length !== 1 || created[0].price !== pending.targetCents || market.remainingQuantity(created[0]) > quantity) {
           throw createError || Error("Создание не подтверждено API; автоматический повтор заблокирован.");
         }
-        this.state.strategies[key] = { orderId: String(created[0].id), remaining: market.remainingQuantity(created[0]), pending: false };
+        this.state.strategies[key] = { orderId: String(created[0].id), remaining: market.remainingQuantity(created[0]), pending: false, query };
         this.save();
         if (current) { result.updated++; this.say("ЦЕНА ИЗМЕНЕНА", `$${current.price / 100} → $${target}. Старый ордер удалён, заменяющий подтверждён API.\n  ID ${created[0].id}; остаток ${this.state.strategies[key].remaining}.`); }
         else { result.created++; this.say("СОЗДАН НОВЫЙ ОРДЕР", `$${target}; остаток ${this.state.strategies[key].remaining}. Создание подтверждено API.\n  ID ${created[0].id}.`); }
         result.changed++;
         await this.notify(`${skin.name}: ордер $${target}, остаток ${this.state.strategies[key].remaining}.`);
       } catch (error) {
-        if (error.code === "BOT_STOPPED") break;
+        if (error.code === "BOT_STOPPED") { advance = false; break; }
         result.failed++;
-        this.say("ОШИБКА", `${error.message}\n  ${deletedForReplacement ? "Старый ордер УДАЛЁН. Новый ордер НЕ ПОДТВЕРЖДЁН." : "Успешное действие по этой строке не подтверждено."} Подробности: bot.log.`);
+        if (!error.balanceLimited) this.say("ОШИБКА", `${error.message}\n  ${deletedForReplacement ? "Старый ордер УДАЛЁН. Новый ордер НЕ ПОДТВЕРЖДЁН." : "Успешное действие по этой строке не подтверждено."} Подробности: bot.log.`);
         if (error.code === "READERS_DISABLED") {
+          advance = false;
           this.stopped = true;
           this.stopReason = error.message;
           break;
         }
-        if (this.traderUntil > Date.now()) break;
+        if (error.balanceLimited) {
+          this.say("ЛИМИТ БАЛАНСА", `Новые строки больше не выставляю. Дальше — только сохранённые подтверждённые ордера и незавершённые замены.${deletedForReplacement ? " Старый ордер удалён; его замена остаётся в очереди восстановления." : " Эта новая строка не выставлена."}`);
+          if (phase === "placing") break;
+        }
+        if (this.traderUntil > Date.now()) { advance = false; break; }
+      } finally {
+        if (trade && phase === "placing" && advance) {
+          this.state.workflow.cursor = entry.index + 1;
+          this.save();
+        }
       }
+    }
+    if (trade && phase === "placing" && this.state.workflow.phase === "placing" && this.state.workflow.cursor >= skins.length) {
+      this.state.workflow.phase = "monitoring"; this.save();
+      this.say("ВЫСТАВЛЕНИЕ ЗАВЕРШЕНО", "Следующий обход — только сохранённые ордера. Невыставленные строки повторно не проверяются.");
     }
     this.context = "";
     this.say("ИТОГ ОБХОДА", `Цен проверено: ${result.checked}\n  НОВЫХ ордеров: ${result.created} | Цен изменено: ${result.updated} | Удалено: ${result.deleted}\n  Без изменений: ${result.unchanged} | Пропущено/остановлено: ${result.skipped} | Ошибок: ${result.failed}${trade ? "" : '\n  Это была ПРОВЕРКА. Возможных действий: ' + result.planned + '; реальных изменений: 0.'}`);
@@ -302,6 +363,13 @@ async function main() {
   const trade = process.argv.includes("--trade");
   try {
     const state = fs.existsSync(stateFile) ? readJson("api-state.json") : { version: 1, strategies: {} };
+    if (trade && process.argv.includes("--add-orders")) {
+      state.workflow = { phase: "placing", cursor: 0 };
+      for (const [key, record] of Object.entries(state.strategies || {})) {
+        if (record.paused && record.reason === "Не выставлен: лимит баланса") delete state.strategies[key];
+      }
+      atomicSave(stateFile, state);
+    }
     const log = createLogger(path.join(root, "bot.log"));
     const notify = async text => {
       if (!config.telegram?.botToken || !config.telegram?.chatId) return;
@@ -321,7 +389,7 @@ async function main() {
       } catch (error) { console.error(error.message); if (!trade) process.exitCode = 1; }
       if (!trade || stop || bot.stopped) break;
       const until = Date.now() + config.intervalSeconds * 1000;
-      log(`[ПАУЗА МЕЖДУ ОБХОДАМИ] ${config.intervalSeconds} сек. Затем новый обход списка.`);
+      log(`[ПАУЗА МЕЖДУ ОБХОДАМИ] ${config.intervalSeconds} сек. Затем ${bot.state.workflow?.phase === "placing" ? "продолжу первичное выставление с сохранённой позиции" : "проверю только сохранённые ордера"}.`);
       while (!stop && Date.now() < until) await new Promise(resolve => setTimeout(resolve, Math.min(1000, until - Date.now())));
     } while (!stop);
     if (bot.stopped) throw Error(bot.stopReason || "Бот остановлен из-за недоступности API.");
