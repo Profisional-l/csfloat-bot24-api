@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const market = require("./csfloat-bot24-market");
-const VERSION = "24.API.7";
+const VERSION = "24.API.8";
 const phases = { 415: "ruby", 416: "sapphire", 417: "black pearl", 418: "phase 1", 419: "phase 2",
   420: "phase 3", 421: "phase 4", 568: "emerald", 569: "phase 1", 570: "phase 2", 571: "phase 3", 572: "phase 4",
   617: "black pearl", 618: "phase 2", 619: "sapphire", // Butterfly Knife, Shadow Daggers
@@ -405,6 +405,8 @@ async function main() {
   process.once("SIGINT", () => { stop = true; console.log("Останавливаю после текущей операции..."); });
   let trade = process.argv.includes("--trade");
   try {
+    try { require("./bot24-update").maintainService(root, { log: console.log }); }
+    catch { console.log("Служебные папки пока не удалось привести в порядок. Работа бота продолжится."); }
     const state = fs.existsSync(stateFile) ? readJson("api-state.json") : { version: 1, strategies: {} };
     let addOrders = process.argv.includes("--add-orders") && (trade || process.argv.includes("--menu"));
     if (process.argv.includes("--menu") && !addOrders) {
