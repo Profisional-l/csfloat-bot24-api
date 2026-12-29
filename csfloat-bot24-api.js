@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const market = require("./csfloat-bot24-market");
-const VERSION = "24.API.9";
+const VERSION = "24.API.10";
 const phases = { 415: "ruby", 416: "sapphire", 417: "black pearl", 418: "phase 1", 419: "phase 2",
   420: "phase 3", 421: "phase 4", 568: "emerald", 569: "phase 1", 570: "phase 2", 571: "phase 3", 572: "phase 4",
   617: "black pearl", 618: "phase 2", 619: "sapphire", // Butterfly Knife, Shadow Daggers
@@ -76,6 +76,61 @@ function createLogger(file, { write = console.log, now = () => new Date(), appen
   };
 }
 
+function telegramEscape(value, limit = 240) {
+  return Array.from(String(value ?? "")).slice(0, limit).join("").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function formatTelegramEvent(type, data = {}) {
+  const e = telegramEscape, money = value => "$" + Number(value).toLocaleString("en-US", { maximumFractionDigits: 2 });
+  const skin = data.skin;
+  const item = skin ? `<b>${e(skin.name, 160)}</b>\nFloat: ${e(skin.minFloat)}–${e(skin.maxFloat)}\nПаттерны: ${skin.paintSeeds?.length ? e(skin.paintSeeds.slice(0, 6).join(", ")) + (skin.paintSeeds.length > 6 ? ` и ещё ${skin.paintSeeds.length - 6}` : "") : "любые"}\n` : "";
+  const link = /^https:\/\/csfloat\.com\/item\/\d+$/.test(skin?.url || "") ? `\n<a href="${skin.url}">Открыть предмет на CSFloat ↗</a>` : "";
+  const footer = `\n\n<i>CSFloat Bot · ${VERSION}</i>`;
+  let text;
+  switch (type) {
+    case "start": text = `▶️ <b>Бот запущен</b>\n\n${data.trade ? "🟢 Торговля включена: могу создавать, менять и удалять ордера." : "🔎 Только проверка: ордера не меняю."}\n${data.phase === "placing" ? "Этап: выставление по твоему списку, затем мониторинг." : "Этап: проверяю только сохранённые ордера."}\nЧитателей API: ${data.readers}.\n\nЗдесь будут подтверждённые действия и важные события.`; break;
+    case "created": text = `🟢 <b>Новый ордер выставлен</b>\n\n${item}\nЦена: <b>${money(data.price)}</b>\nОсталось купить: ${data.quantity} шт.\nОрдер: <code>${e(data.id)}</code>\n\n✅ Создание подтверждено CSFloat.${link}`; break;
+    case "updated": text = `${data.price < data.oldPrice ? "📉 <b>Цена понижена</b>" : "📈 <b>Цена повышена</b>"}\n\n${item}\nБыло: ${money(data.oldPrice)}\nСтало: <b>${money(data.price)}</b>\nРазница: ${data.price < data.oldPrice ? "−" : "+"}${money(Math.abs(data.price - data.oldPrice))}\nОсталось купить: ${data.quantity} шт.\nОрдер: <code>${e(data.id)}</code>\n\n✅ Старый ордер заменён. Новая цена подтверждена.${link}`; break;
+    case "deleted": text = `🗑 <b>Ордер удалён</b>\n\n${item}\nЦена ордера: ${money(data.oldPrice)}\nДля первого места нужно: ${money(data.price)}\nТвой максимум: <b>${money(skin.maxPrice)}</b>\n\nУдаление подтверждено. Новый ордер не создан: цена выше твоего предела. Эта строка остановлена.${link}`; break;
+    case "balance": text = `💰 <b>Не хватает доступного баланса</b>\n\n${item}\nНовые строки больше не выставляю. Перехожу к сохранённым ордерам.${data.deleted ? "\n⚠️ Старый ордер удалён; его замена пока не выставлена и остаётся в очереди восстановления." : "\nЭтот новый ордер не выставлен."}\n\nКогда пополнишь баланс: останови бота → 2_START.cmd → пункт 2.`; break;
+    case "wait": text = `⏳ <b>Пауза: ${data.main ? "управление ордерами" : "чтение цен"}</b>\n\n${data.reason === "network" ? "CSFloat не отвечает из-за ошибки соединения." : "CSFloat временно ограничил запросы (429/−20)."}\nБлижайшая попытка — через ${Math.ceil(data.delayMs / 1000)} сек. Повторный отказ может увеличить паузу.\n${skin ? `\nСейчас: <b>${e(skin.name)}</b>\n` : ""}\nЖду доступа к API. Продолжу автоматически; список не пропускаю. Повторные паузы объединяю в одно уведомление.`; break;
+    case "resumed": text = `✅ <b>API снова отвечает</b>\n\nПродолжаю проверку с того же места.${skin ? `\nПредмет: <b>${e(skin.name)}</b>` : ""}`; break;
+    case "review": text = `🔎 <b>Проверь ордер на CSFloat</b>\n\n${item}\n${e(data.reason)}\n\nПовторное создание заблокировано, чтобы не купить лишнее. Базу api-state.json не удаляй.${link}`; break;
+    case "error": text = `⚠️ <b>Действие не подтверждено</b>\n\n${item}\n${data.deleted ? "Старый ордер УДАЛЁН. Новый ордер НЕ ПОДТВЕРЖДЁН." : "Успешное действие не подтверждено."}\n\nПроверь свои ордера и историю покупок на CSFloat. Подробности — в bot.log; config.json никому не отправляй.`; break;
+    case "summary": {
+      const r = data.result;
+      text = `${data.trade ? "📊 <b>Итоги обхода</b>" : "🔎 <b>Проверка завершена</b>"}\n\nЦен проверено: <b>${r.checked}</b>\n🟢 Новых ордеров: <b>${r.created}</b>\n🔄 Цен изменено: <b>${r.updated}</b>\n🗑 Удалено: ${r.deleted}\n➖ Без изменений: ${r.unchanged}\n⏭ Пропущено / остановлено: ${r.skipped}\n⚠️ Ошибок: ${r.failed}\n\n${data.trade ? data.stopped ? "Обход прерван остановкой бота." : `Дальше: ${data.phase === "placing" ? "продолжу выставление с сохранённого места" : "мониторинг сохранённых ордеров"}.\nПауза между обходами: ${data.interval} сек.\nПри отсутствии действий итоги приходят раз в 15 минут.` : `Реальных изменений: <b>0</b>. Возможных действий: ${r.planned}.\nЧтобы включить торговлю: открой 2_START.cmd и выбери 1.`}`;
+      break;
+    }
+    case "stop": text = `${data.fatal ? "🔴 <b>Бот остановлен: нужен твой ответ</b>" : "⏹ <b>Бот остановлен</b>"}\n\n${data.fatal ? "API недоступен. Проверь ключи и доступ к аккаунтам. Подробности — в bot.log." : data.trade ? "Новые проверки и изменения прекращены. Ордеры на CSFloat остаются активными." : "Проверка закончена. Ордеры не менялись."}\n\nСостояние сохранено. Для продолжения — 2_START.cmd. Базу api-state.json не удаляй.`; break;
+    default: throw Error("Неизвестное событие Telegram.");
+  }
+  return text + footer;
+}
+
+function createTelegramSender(config, { fetchImpl = globalThis.fetch, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+  let queue = Promise.resolve(), nextAt = 0, blockedUntil = 0;
+  return text => {
+    if (!config?.botToken || !config?.chatId) return Promise.resolve();
+    const send = async () => {
+      if (now() < blockedUntil) throw Error("Telegram временно ограничил уведомления.");
+      if (now() < nextAt) await sleep(nextAt - now());
+      nextAt = now() + 3100; // Also respect the 20 messages/minute limit for groups.
+      const response = await fetchImpl(`https://api.telegram.org/bot${config.botToken}/sendMessage`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({ chat_id: config.chatId, text, parse_mode: "HTML", link_preview_options: { is_disabled: true } }),
+      });
+      const result = await response.json();
+      if (response.status === 429 || result.error_code === 429) {
+        blockedUntil = now() + Math.max(30000, (Number(result.parameters?.retry_after) || 0) * 1000);
+      }
+      if (!response.ok || !result.ok) throw Error("Telegram не подтвердил отправку.");
+    };
+    const task = queue.then(send);
+    queue = task.catch(() => {});
+    return task;
+  };
+}
+
 function startupSummary(state) {
   if (state.version !== 1 || !state.strategies || Array.isArray(state.strategies) || typeof state.strategies !== "object") throw Error("Не удалось прочитать базу ордеров. Не удаляй api-state.json; пришли его для проверки.");
   const records = Object.values(state.strategies);
@@ -139,7 +194,7 @@ async function resetForNewList(bot, root, { ask, write = console.log, backup = r
 }
 
 class ApiBot {
-  constructor(config, { transport = market.requestJson, log = console.log, state = { version: 1, strategies: {} }, save = () => {}, shouldStop = () => false, notify = async () => {}, readerOptions = {} } = {}) {
+  constructor(config, { transport = market.requestJson, log = console.log, state = { version: 1, strategies: {} }, save = () => {}, shouldStop = () => false, notify = async () => {}, readerOptions = {}, now = Date.now } = {}) {
     this.config = validateConfig(config);
     this.transport = transport;
     this.log = log;
@@ -147,6 +202,10 @@ class ApiBot {
     if (state.version !== 1 || !state.strategies || Array.isArray(state.strategies)) throw Error("Неверный формат api-state.json. Не удаляйте файл; проверьте его копию.");
     this.save = () => save(this.state);
     this.shouldStop = shouldStop;
+    this.now = now;
+    this.telegramTimes = new Map();
+    this.telegramPending = new Set();
+    this.notify = async message => { try { await notify(message); } catch { this.log("Telegram: уведомление не доставлено. Проверь botToken, chatId и доступ бота к чату; работа с ордерами продолжается."); } };
     this.readers = new market.ReaderPool(this.config.readerApiKeys, transport, (message, event) => {
       this.log(message, { detail: true });
       if (event?.kind === "wait") {
@@ -155,6 +214,7 @@ class ApiBot {
         const time = new Date(Date.now() + event.delayMs).toLocaleTimeString("ru-RU", { hour12: false });
         this.say("ОЖИДАНИЕ API", `${reason}. Повтор через ${Math.ceil(event.delayMs / 1000)} сек, примерно в ${time}.\n  Жду доступа к API, не цены. Этот предмет остаётся в очереди. Ctrl+C — остановить.`);
       } else if (event?.kind === "resumed") this.say("ПРОДОЛЖАЮ", "Ответ API получен. Продолжаю проверку этого предмета.");
+      this.readerNotice(event);
     }, {
       intervalMs: this.config.readerIntervalSeconds * 1000, ...readerOptions, shouldStop: () => this.shouldStop() || this.stopped,
     });
@@ -162,8 +222,35 @@ class ApiBot {
     this.traderUntil = 0;
     this.stopped = false;
     this.shouldStop = shouldStop;
-    this.notify = async message => { try { await notify(message); } catch { this.log("Telegram: не удалось отправить уведомление."); } };
   }
+
+  notice(type, data = {}, key, cooldownMs = 15 * 60 * 1000) {
+    if (key && this.telegramTimes.has(key) && this.now() - this.telegramTimes.get(key) < cooldownMs) return Promise.resolve();
+    if (key) this.telegramTimes.set(key, this.now());
+    const task = this.notify(formatTelegramEvent(type, data));
+    this.telegramPending.add(task);
+    task.finally(() => this.telegramPending.delete(task));
+    return task;
+  }
+
+  readerNotice(event) {
+    if (event?.kind === "wait" && event.reason !== "pacing") {
+      if (!this.readerWaiting) {
+        this.readerWaiting = true;
+        this.readerAlerted = this.readerAlertAt === undefined || this.now() - this.readerAlertAt >= 5 * 60 * 1000;
+        if (this.readerAlerted) {
+          this.readerAlertAt = this.now();
+          void this.notice("wait", { ...event, skin: this.currentSkin });
+        }
+      }
+    } else if (event?.kind === "resumed" && this.readerWaiting) {
+      this.readerWaiting = false;
+      if (this.readerAlerted) void this.notice("resumed", { skin: this.currentSkin });
+      this.readerAlerted = false;
+    }
+  }
+
+  async flushNotices() { await Promise.all([...this.telegramPending]); }
 
   say(status, text) {
     this.log(`[${status}] ${this.context ? this.context + "\n  " : ""}${text}`);
@@ -177,6 +264,7 @@ class ApiBot {
       if (error.rateLimited || market.isRateLimit(error.message)) {
         this.traderUntil = Date.now() + Math.max(30000, error.retryMs || 0);
         this.say("ОЖИДАНИЕ API ОСНОВЫ", `CSFloat ограничил запросы управления ордерами. Пауза ${Math.ceil((this.traderUntil - Date.now()) / 1000)} сек; результат создания проверяется отдельно.`);
+        void this.notice("wait", { main: true, delayMs: this.traderUntil - Date.now(), skin: this.currentSkin }, "main-wait");
       }
       if (error.status === 401 || error.status === 403) {
         this.stopped = true;
@@ -226,6 +314,7 @@ class ApiBot {
 
   async cycle(skins, trade = false) {
     this.context = "";
+    this.currentSkin = null;
     const phase = this.state.workflow?.phase || (Object.keys(this.state.strategies).length ? "monitoring" : "placing");
     if (trade && !this.state.workflow) { this.state.workflow = { phase, cursor: 0 }; this.save(); }
     let entries;
@@ -258,6 +347,7 @@ class ApiBot {
     let position = 0;
     for (const entry of entries) {
       const { skin } = entry;
+      this.currentSkin = skin;
       position++;
       if (this.stopped || this.shouldStop()) break;
       const seeds = skin.paintSeeds.length ? skin.paintSeeds.slice(0, 3).join(",") + (skin.paintSeeds.length > 3 ? ` +${skin.paintSeeds.length - 3}` : "") : "любые";
@@ -276,6 +366,7 @@ class ApiBot {
         if (record?.orderId && !current && !record.pending) {
           if (trade) { record.paused = true; this.save(); }
           result.skipped++; this.say("ПРОПУЩЕН", "Свой ордер исчез или исполнен. Повторное создание заблокировано до сверки.");
+          await this.notice("review", { skin, reason: "Сохранённый ордер больше не найден. Он мог исполниться или быть удалён вручную." }, "review:" + key);
           continue;
         }
         const quantity = current ? market.remainingQuantity(current) : (record?.remaining ?? skin.quantity);
@@ -290,6 +381,7 @@ class ApiBot {
         }
         if (record?.pending && record.stage === "creating" && !current) {
           result.skipped++; this.say("НУЖНА СВЕРКА", "Предыдущее создание не подтверждено. Повтор заблокирован; проверь ордера на CSFloat и api-state.json.");
+          await this.notice("review", { skin, reason: "Предыдущая попытка создания не подтверждена. Сначала нужно сверить открытые ордера и покупки." }, "review:" + key);
           continue;
         }
         if (record?.pending && current && String(current.id) !== record.orderId) {
@@ -335,7 +427,7 @@ class ApiBot {
           this.state.strategies[key] = { paused: true, reason: "Цена выше максимума" }; this.save();
           this.say("УДАЛЁН", `Удаление ордера $${current.price / 100} подтверждено. Цель $${target} выше максимума $${skin.maxPrice}. Эта строка остановлена; новый ордер НЕ создан.`);
           result.changed++; result.deleted++;
-          await this.notify(`${skin.name}: ордер удалён, цена выше лимита.`); continue;
+          await this.notice("deleted", { skin, oldPrice: current.price / 100, price: target }); continue;
         }
         // Mark uncertain POST before sending it. A timeout must never create duplicates next cycle.
         pending.stage = "creating"; this.save();
@@ -367,11 +459,12 @@ class ApiBot {
         if (current) { result.updated++; this.say("ЦЕНА ИЗМЕНЕНА", `$${current.price / 100} → $${target}. Старый ордер удалён, заменяющий подтверждён API.\n  ID ${created[0].id}; остаток ${this.state.strategies[key].remaining}.`); }
         else { result.created++; this.say("СОЗДАН НОВЫЙ ОРДЕР", `$${target}; остаток ${this.state.strategies[key].remaining}. Создание подтверждено API.\n  ID ${created[0].id}.`); }
         result.changed++;
-        await this.notify(`${skin.name}: ордер $${target}, остаток ${this.state.strategies[key].remaining}.`);
+        await this.notice(current ? "updated" : "created", { skin, oldPrice: current?.price / 100, price: target, quantity: this.state.strategies[key].remaining, id: created[0].id });
       } catch (error) {
         if (error.code === "BOT_STOPPED") { advance = false; break; }
         result.failed++;
         if (!error.balanceLimited) this.say("ОШИБКА", `${error.message}\n  ${deletedForReplacement ? "Старый ордер УДАЛЁН. Новый ордер НЕ ПОДТВЕРЖДЁН." : "Успешное действие по этой строке не подтверждено."} Подробности: bot.log.`);
+        if (!error.balanceLimited) await this.notice("error", { skin, deleted: deletedForReplacement }, deletedForReplacement ? "replacement-error" : "item-error", 5 * 60 * 1000);
         if (error.code === "READERS_DISABLED") {
           advance = false;
           this.stopped = true;
@@ -380,6 +473,7 @@ class ApiBot {
         }
         if (error.balanceLimited) {
           this.say("ЛИМИТ БАЛАНСА", `Новые строки больше не выставляю. Дальше — только сохранённые подтверждённые ордера и незавершённые замены.${deletedForReplacement ? " Старый ордер удалён; его замена остаётся в очереди восстановления." : " Эта новая строка не выставлена."}`);
+          await this.notice("balance", { skin, deleted: deletedForReplacement }, "balance");
           if (phase === "placing") break;
         }
         if (this.traderUntil > Date.now()) { advance = false; break; }
@@ -395,7 +489,11 @@ class ApiBot {
       this.say("ВЫСТАВЛЕНИЕ ЗАВЕРШЕНО", "Следующий обход — только сохранённые ордера. Невыставленные строки повторно не проверяются.");
     }
     this.context = "";
+    this.currentSkin = null;
     this.say("ИТОГ ОБХОДА", `Цен проверено: ${result.checked}\n  НОВЫХ ордеров: ${result.created} | Цен изменено: ${result.updated} | Удалено: ${result.deleted}\n  Без изменений: ${result.unchanged} | Пропущено/остановлено: ${result.skipped} | Ошибок: ${result.failed}${trade ? "" : '\n  Это была ПРОВЕРКА. Возможных действий: ' + result.planned + '; реальных изменений: 0.'}`);
+    const nextPhase = this.state.workflow?.phase || phase;
+    await this.notice("summary", { result, trade, phase: nextPhase, interval: this.config.intervalSeconds, stopped: this.stopped || this.shouldStop() },
+      "summary:" + nextPhase, !trade || result.changed ? 0 : 15 * 60 * 1000);
     return result;
   }
 }
@@ -445,32 +543,34 @@ async function main() {
       atomicSave(stateFile, state);
     }
     const log = createLogger(path.join(root, "bot.log"));
-    const notify = async text => {
-      if (!config.telegram?.botToken || !config.telegram?.chatId) return;
-      const response = await fetch(`https://api.telegram.org/bot${config.telegram.botToken}/sendMessage`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(10000),
-        body: JSON.stringify({ chat_id: config.telegram.chatId, text }),
-      });
-      if (!response.ok || !(await response.json()).ok) throw Error("Telegram не подтвердил отправку.");
-    };
+    const notify = createTelegramSender(config.telegram);
     const bot = new ApiBot(config, { state, log, notify, save: value => atomicSave(stateFile, value), shouldStop: () => stop });
     if (resetRequested && !await resetForNewList(bot, root, { ask: prompt.ask })) return;
     prompt?.close();
     console.log(`\n========== CSFloat Bot ${VERSION} ==========\n${trade ? "ТОРГОВЛЯ ВКЛЮЧЕНА: создание, замена и удаление ордеров" : "ТОЛЬКО ПРОВЕРКА: ордера не изменяются"}\n`);
     console.log(`Папка: ${root}\nРынок: ${config.readerApiKeys.length} ключ(а) читателей. Основа: только свои ордера. Браузер не используется.`);
-    do {
+    await bot.notice("start", { trade, phase: startupSummary(bot.state).phase, readers: config.readerApiKeys.length });
+    try { do {
       try {
         const result = await bot.cycle(skins, trade);
         if (!trade && result.failed) process.exitCode = 1;
-      } catch (error) { console.error(error.message); if (!trade) process.exitCode = 1; }
+      } catch (error) {
+        console.error(error.message);
+        await bot.notice("error", {}, "cycle-error", 5 * 60 * 1000);
+        if (!trade) process.exitCode = 1;
+      }
       if (!trade || stop || bot.stopped) break;
       const until = Date.now() + config.intervalSeconds * 1000;
       log(`[ПАУЗА МЕЖДУ ОБХОДАМИ] ${config.intervalSeconds} сек. Затем ${bot.state.workflow?.phase === "placing" ? "продолжу первичное выставление с сохранённой позиции" : "проверю только сохранённые ордера"}.`);
       while (!stop && Date.now() < until) await new Promise(resolve => setTimeout(resolve, Math.min(1000, until - Date.now())));
     } while (!stop);
     if (bot.stopped) throw Error(bot.stopReason || "Бот остановлен из-за недоступности API.");
+    } finally {
+      await bot.notice("stop", { trade, fatal: bot.stopped });
+      await bot.flushNotices();
+    }
   } finally { prompt?.close(); cleanup(); }
 }
 
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { ApiBot, parseSkins, validateConfig, strategyKey, atomicSave, formatTerminal, createLogger, startupSummary, selectStartupAction, createPrompt, prepareAdditionalOrders, resetForNewList };
+module.exports = { ApiBot, parseSkins, validateConfig, strategyKey, atomicSave, formatTerminal, createLogger, startupSummary, selectStartupAction, createPrompt, prepareAdditionalOrders, resetForNewList, formatTelegramEvent, createTelegramSender };

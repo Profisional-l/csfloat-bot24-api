@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "version": "24.API.9",
-  "releaseId": "2026-12-27T09:31:23.622Z",
+  "version": "24.API.10",
+  "releaseId": "2026-12-29T07:21:57.240Z",
   "files": [
     {
       "name": "csfloat-bot24-api.js",
-      "size": 36835,
-      "sha256": "82cd21682242d648469a555fbd73cd4fdf158f5ac7f135ae83e150c43f9d3b92"
+      "size": 47944,
+      "sha256": "181f8b275793f48c9d477d8de2b90c615e1fbbff46ed4cd2d70c87fae5c080c7"
     },
     {
       "name": "csfloat-bot24-market.js",
@@ -35,8 +35,8 @@
     },
     {
       "name": "ИНСТРУКЦИЯ.txt",
-      "size": 4105,
-      "sha256": "71dbe099270ed9d7973e7f93d5289cc5e52faa2ba49748989927c597b51f4da6"
+      "size": 4852,
+      "sha256": "d325feaae60b21263b158944e2de792a405ccd7e145778541a73479e4fadabc1"
     },
     {
       "name": "config.example.json",
