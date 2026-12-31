@@ -42,6 +42,24 @@ function remainingQuantity(order) {
   return qty - bought;
 }
 
+// A concrete item is a witness of competition, not evidence that two ranges
+// are identical. Never use this predicate to adopt, cancel or replace an order.
+function itemSatisfies(item, order) {
+  if (!item || item.market_hash_name !== order.market_hash_name || order.expression) return false;
+  const h = order.hybrid_properties || {};
+  const supported = new Set(['min_float', 'max_float', 'paint_seeds', 'paint_index',
+    'applied_stickers', 'applied_keychains', 'min_keychain_pattern', 'max_keychain_pattern']);
+  if (Object.keys(h).some(key => !supported.has(key) && h[key] != null)) return false;
+  if (h.applied_stickers?.length || h.applied_keychains?.length || h.min_keychain_pattern != null || h.max_keychain_pattern != null) return false;
+  const min = h.min_float ?? 0, max = h.max_float ?? 1;
+  // The input file explicitly uses >= min and < max. No epsilon/rounding:
+  // 0.449999 and 0.45, or 0.07 and 0.07001, remain different conditions.
+  if (![item.float_value, min, max].every(Number.isFinite) || min < 0 || max > 1 || min >= max || item.float_value < min || item.float_value >= max) return false;
+  if (h.paint_index != null && item.paint_index !== h.paint_index) return false;
+  if (h.paint_seeds?.length && !h.paint_seeds.includes(item.paint_seed)) return false;
+  return true;
+}
+
 // similar-orders may aggregate several users at one price. Subtract only the
 // verified orders of the browser account, preserving competitors at that price.
 function competitorPrice(rows, ownOrders = []) {
@@ -199,5 +217,5 @@ class ReaderPool {
   }
 }
 
-module.exports = { isRateLimit, arrayPayload, sameConditions, remainingQuantity,
+module.exports = { isRateLimit, arrayPayload, sameConditions, remainingQuantity, itemSatisfies,
   competitorPrice, candidatePrice, targetPrice, ReaderPool, requestJson, isBalanceError };

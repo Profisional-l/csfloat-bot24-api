@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const market = require("./csfloat-bot24-market");
-const VERSION = "24.API.10";
+const VERSION = "24.API.11";
 const phases = { 415: "ruby", 416: "sapphire", 417: "black pearl", 418: "phase 1", 419: "phase 2",
   420: "phase 3", 421: "phase 4", 568: "emerald", 569: "phase 1", 570: "phase 2", 571: "phase 3", 572: "phase 4",
   617: "black pearl", 618: "phase 2", 619: "sapphire", // Butterfly Knife, Shadow Daggers
@@ -312,6 +312,33 @@ class ApiBot {
     return { market_hash_name: item.market_hash_name, hybrid_properties: hybrid };
   }
 
+  async marketPrice(skin, query, orders) {
+    const limit = 100;
+    const similar = market.arrayPayload(await this.readers.request("POST", `/api/v1/buy-orders/similar-orders?limit=${limit}`, query));
+    if (similar.length >= limit) throw Error("Ответ similar-orders достиг лимита; полнота конкурентов не подтверждена. Ордер сохранён.");
+    const own = ownMatching(orders, query);
+    const prices = [market.competitorPrice(similar, own)];
+    const id = skin.url.match(/\/item\/(\d+)/)[1];
+    // Monitoring still visits only saved entries. Fetch their reference item
+    // once per process, never rescan the unplaced rows or use the trader key.
+    if (!this.listings.has(id)) await this.query(skin);
+    const item = this.listings.get(id);
+    if (!market.itemSatisfies(item, query)) {
+      this.log(`${skin.name}: дополнительная проверка по предмету недоступна: его float/паттерн/фаза не подтверждены внутри заданных условий.`, { detail: true });
+      // A partial book must not lower an existing price or create a new order.
+      throw Error("Предмет по ссылке не подтверждён внутри заданных условий. Для сравнения конкурентов укажи подходящую ссылку; ордер сохранён.");
+    }
+    const listing = market.arrayPayload(await this.readers.request("GET", `/api/v1/listings/${id}/buy-orders?limit=${limit}`));
+    if (listing.length >= limit) throw Error("Список ордеров предмета достиг лимита; полнота конкурентов не подтверждена. Ордер сохранён.");
+    const compatible = listing.filter(row => market.itemSatisfies(item, row));
+    const compatibleOwn = orders.filter(row => market.itemSatisfies(item, row));
+    prices.push(market.competitorPrice(compatible, compatibleOwn));
+    this.log(`${skin.name}: сравнение API similar=${prices[0] ?? "нет"}; предмет float=${item.float_value}: ${prices[1] ?? "нет"}. Условия своего ордера не объединяются.`, { detail: true });
+    // The two ladders can contain the same orders. Never add their quantities.
+    const available = prices.filter(price => price !== null);
+    return available.length ? Math.max(...available) : null;
+  }
+
   async cycle(skins, trade = false) {
     this.context = "";
     this.currentSkin = null;
@@ -388,8 +415,7 @@ class ApiBot {
           if (current.price !== record.targetCents || quantity > record.remaining) throw Error("После сбоя появился неожиданный ордер; нужна сверка.");
           if (trade) { this.state.strategies[key] = { orderId: String(current.id), remaining: quantity, pending: false }; this.save(); }
         }
-        const data = await this.readers.request("POST", "/api/v1/buy-orders/similar-orders?limit=100", query);
-        const best = market.competitorPrice(market.arrayPayload(data), own);
+        const best = await this.marketPrice(skin, query, orders);
         result.checked++;
         if (best === null) { result.unchanged++; this.say("БЕЗ ИЗМЕНЕНИЙ", `Конкурентов нет. ${current ? 'Твой ордер $' + current.price / 100 + ' сохранён.' : 'Новый ордер не создаю.'}`); continue; }
         const target = market.candidatePrice(best, skin.minPrice);

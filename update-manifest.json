@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "version": "24.API.10",
-  "releaseId": "2026-12-29T07:21:57.240Z",
+  "version": "24.API.11",
+  "releaseId": "2026-12-31T04:17:37.875Z",
   "files": [
     {
       "name": "csfloat-bot24-api.js",
-      "size": 47944,
-      "sha256": "181f8b275793f48c9d477d8de2b90c615e1fbbff46ed4cd2d70c87fae5c080c7"
+      "size": 50299,
+      "sha256": "a09563e3a64d08dd1f396b0f8e58b969d3f9620513188a83845ba89d61a8f85a"
     },
     {
       "name": "csfloat-bot24-market.js",
-      "size": 9780,
-      "sha256": "0c1979e952d3c9a555102a775347422f2759aed10f82ca7a31c94d03ad756491"
+      "size": 11101,
+      "sha256": "c300070d4c60a05008c7d0bc8b4030e0db7c722e7c704632b4c6e1d6c1c34dd3"
     },
     {
       "name": "bot24-update.js",
@@ -35,8 +35,8 @@
     },
     {
       "name": "ИНСТРУКЦИЯ.txt",
-      "size": 4852,
-      "sha256": "d325feaae60b21263b158944e2de792a405ccd7e145778541a73479e4fadabc1"
+      "size": 5328,
+      "sha256": "4b9f0fea1f5aded4beecb4b2df4acc1218586decc2dc470a3dec617082ee7c9f"
     },
     {
       "name": "config.example.json",
